@@ -71,14 +71,14 @@ local function isBlacklisted(ref)
     end
 end
 
-function this.positionRef(ref, rayResult)
+function this.positionRef(ref, rayResult, bottomOffset)
     if not rayResult then
         --This only happens when the ref is
         --beyond the edge of the active cells
         return false
     end
     local bb = ref.object.boundingBox
-    local newZ = rayResult.intersection.z - (bb.min.z * ref.scale)
+    local newZ = rayResult.intersection.z - (bottomOffset or bb.min.z * ref.scale)
     ref.position = {ref.position.x, ref.position.y, newZ}
 end
 
@@ -111,10 +111,11 @@ function this.getGroundBelowRef(e)
         ignore = ignoreList,
         returnNormal = true,
         useBackTriangles = false,
+        maxDistance = e.maxDistance,
         root = e.terrainOnly and tes3.game.worldLandscapeRoot or nil
     }
 
-    if not result then --look up instead
+    if not result and not e.downwardOnly then --look up instead
         result = tes3.rayTest {
             position = {ref.position.x, ref.position.y, ref.position.z + offset},
             direction = {0, 0, 1},
@@ -127,6 +128,13 @@ function this.getGroundBelowRef(e)
     return result
 end
 
+function this.applyGroundResult(ref, result)
+    this.positionRef(ref, result)
+    if doOrient(result) then
+        this.orientRef(ref, result)
+    end
+end
+
 function this.orientRefToGround(params)
     local ref = params.ref
     if isBlacklisted(ref) and not params.ignoreBlackList then
@@ -135,22 +143,8 @@ function this.orientRefToGround(params)
 
     local result = this.getGroundBelowRef({ref = ref, offset = params.offset})
     if result then
-        this.positionRef(ref, result)
-        if doOrient(result) then
-            this.orientRef(ref, result)
-        end
+        this.applyGroundResult(ref, result)
     end
-end
-
-function this.getCloseEnough(e)
-    local maxDistanceHorizontal = e.distHorizontal or math.huge
-    local maxDistanceVertical = e.distVertical or math.huge
-    local pos1 = tes3vector3.new(e.ref1.position.x, e.ref1.position.y, 0)
-    local pos2 = tes3vector3.new(e.ref2.position.x, e.ref2.position.y, 0)
-    local distHorizontal = pos1:distance(pos2)
-    local distVertical = math.abs(e.ref1.position.z - e.ref2.position.z)
-    return  distHorizontal < maxDistanceHorizontal
-        and distVertical < maxDistanceVertical
 end
 
 

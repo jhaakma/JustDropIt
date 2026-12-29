@@ -80,78 +80,170 @@ local function isCarryable(object)
     end
 end
 
---Determine ref width using bounding box
----@param reference tes3reference
----@return number
-local function getMaxWidth(reference)
-    local bbox = reference.object.boundingBox
-    local width = math.max(
-        bbox.max.x - bbox.min.x,
-        bbox.max.y - bbox.min.y,
-        bbox.max.z - bbox.min.z
-    )
-    return width
+local exteriorCellSize = 8192
+local contactProbeLength = 2 * dropContactClearance
+
+local function isFinite(value)
+    return value > -math.huge and value < math.huge
 end
 
+local function captureTransform(ref)
+    return {
+        handle = tes3.makeSafeObjectHandle(ref),
+        position = ref.position:copy(),
+        orientation = ref.orientation:copy(),
+        scale = ref.scale,
+    }
+end
 
+local function getUnmovedReference(snapshot)
+    local ref = snapshot.handle:getObject()
+    if ref and ref.sceneNode and not ref.deleted
+        and ref.position:distance(snapshot.position) == 0
+        and ref.orientation:distance(snapshot.orientation) == 0
+        and ref.scale == snapshot.scale then
+        return ref
+    end
+end
 
----@param reference tes3reference
-local function dropNearbyObjects(reference, processedRefs)
-    processedRefs = processedRefs or {}
-    processedRefs[reference] = true
-    common.logger:debug("Dropping nearby objects for %s", reference)
-    local nearbyRefs = {}
-    for _, cell in pairs( tes3.getActiveCells() ) do
-        for nearbyRef in cell:iterateReferences() do
-            if not processedRefs[nearbyRef] then
-                if isCarryable(nearbyRef.baseObject) then
-                    local closeEnough = orient.getCloseEnough{
-                        ref1 = reference,
-                        ref2 = nearbyRef,
-                        distHorizontal = getMaxWidth(reference)
-                    }
-                    if closeEnough then
-                        table.insert(nearbyRefs, nearbyRef)
-                    end
+local modelAxes = { "x", "y", "z" }
+local function getStackBottomOffset(ref)
+    local up = ref.sceneNode.worldTransform.rotation.z
+    local bounds = ref.object.boundingBox
+    if not (isFinite(up.x) and isFinite(up.y) and isFinite(up.z)) then return end
+    -- Keep Just Drop It's base convention for upright items on slopes.
+    if up.z > 0.6 then
+        return bounds.min.z * ref.scale
+    end
+    -- A sideways placement is supported by the nearly horizontal model face.
+    for _, axis in ipairs(modelAxes) do
+        local alignment = up[axis]
+        if math.abs(alignment) >= 0.9999 then
+            local face = alignment > 0 and bounds.min[axis] or -bounds.max[axis]
+            return face * ref.scale, true
+        end
+    end
+end
+
+local function findGroundForStackItem(ref, maxDistance)
+    local bottomOffset, keepOrientation = getStackBottomOffset(ref)
+    if not bottomOffset then return end
+    local bottom = ref.position.z + bottomOffset
+    if not isFinite(bottom) then return end
+    return orient.getGroundBelowRef{
+        ref = ref,
+        offset = bottomOffset + dropContactClearance,
+        maxDistance = maxDistance,
+        downwardOnly = true,
+    }, bottom, keepOrientation and bottomOffset
+end
+
+local function captureSupportedItems(support, processed)
+    local items = {}
+    local node = support.sceneNode
+    if not node then return items end
+
+    local center = node.worldBoundOrigin
+    local radius = node.worldBoundRadius + dropContactClearance
+    if not (radius > 0 and isFinite(radius) and isFinite(center.x) and isFinite(center.y) and isFinite(center.z)) then
+        return items
+    end
+    local minX, maxX = center.x - radius, center.x + radius
+    local minY, maxY = center.y - radius, center.y + radius
+
+    local function checkCell(cell)
+        for ref in cell:iterateReferences() do
+            local pos = ref.position
+            if ref ~= support and not (processed and processed[ref]) and ref.sceneNode
+                and pos.x >= minX and pos.x <= maxX and pos.y >= minY and pos.y <= maxY
+                and isCarryable(ref.baseObject) then
+                -- Require the actual supporting surface to touch the item's base.
+                local result, bottom = findGroundForStackItem(ref, contactProbeLength)
+                if result and result.reference == support
+                    and math.abs(bottom - result.intersection.z) <= dropContactClearance then
+                    table.insert(items, captureTransform(ref))
                 end
             end
         end
     end
 
-    --Sort from lowest to heighest
-    table.sort(nearbyRefs, function(a, b)
-        return a.position.z < b.position.z
-    end)
-    for _, nearbyRef in pairs(nearbyRefs) do
-        common.logger:debug("Dropping %s near %s", nearbyRef.id, reference.id)
-        local result = orient.getGroundBelowRef({ref = nearbyRef, offset = 0})
-        if result and result.reference == reference then
-            local safeParent = tes3.makeSafeObjectHandle(reference)
-            local parentZ = reference.position.z
-            local safeRef = tes3.makeSafeObjectHandle(nearbyRef)
-            timer.delayOneFrame(function()timer.delayOneFrame(function()timer.delayOneFrame(function()timer.delayOneFrame(function()timer.delayOneFrame(function()timer.delayOneFrame(function()
-                if safeParent and safeParent:valid() and math.isclose(parentZ, reference.position.z) then
-                    common.logger:debug("Parent %s still exists and wasn't moved, don't bother dropping children", reference.id)
-                    return
+    local cell = support.cell
+    if not cell then return items end
+    checkCell(cell)
+    if not cell.isInterior then
+        for _, neighbor in pairs(tes3.getActiveCells()) do
+            if neighbor ~= cell and not neighbor.isInterior
+                and neighbor.gridX >= math.floor(minX / exteriorCellSize)
+                and neighbor.gridX <= math.floor(maxX / exteriorCellSize)
+                and neighbor.gridY >= math.floor(minY / exteriorCellSize)
+                and neighbor.gridY <= math.floor(maxY / exteriorCellSize) then
+                checkCell(neighbor)
+            end
+        end
+    end
+    table.sort(items, function(a, b) return a.position.z < b.position.z end)
+    return items
+end
+
+local function dropUnsupportedItems(items, processed)
+    for _, item in ipairs(items) do
+        local ref = getUnmovedReference(item)
+        if ref and not processed[ref] then
+            processed[ref] = true
+            local ground, bottom, sideOffset = findGroundForStackItem(ref)
+            if ground and isFinite(ground.intersection.z)
+                and bottom - ground.intersection.z > dropContactClearance then
+                -- MWSE reuses the pick record storage for the next ray test.
+                local landing = {
+                    intersection = ground.intersection:copy(),
+                    normal = ground.normal:copy(),
+                    reference = ground.reference,
+                }
+                local supportedItems = captureSupportedItems(ref, processed)
+                if sideOffset then
+                    orient.positionRef(ref, landing, sideOffset)
+                else
+                    orient.applyGroundResult(ref, landing)
                 end
-                if safeRef and safeRef:valid() then
-                    dropNearbyObjects(nearbyRef, processedRefs)
-                    orient.orientRefToGround{ref = nearbyRef, ignoreBlackList = true, offset = 0}
-                end
-            end)end)end)end)end)end)
-        else
-            common.logger:debug("Raytest from %s didn't return original reference %s, hit %s instead", nearbyRef, reference.id, result and result.reference)
+                dropUnsupportedItems(supportedItems, processed)
+            end
         end
     end
 end
 
----@param e activateEventData
-local function onActivate(e)
-    if isCarryable(e.target.object) then
-        dropNearbyObjects(e.target)
+local function captureStack(ref)
+    if config.mcmConfig.enabled and ref and ref.sceneNode and isCarryable(ref.baseObject) then
+        local items = captureSupportedItems(ref)
+        if #items > 0 then
+            return { support = captureTransform(ref), items = items }
+        end
     end
 end
-event.register("activate", onActivate, {priority = 1000})
+
+local function settleStack(stack)
+    if config.mcmConfig.enabled and stack and not getUnmovedReference(stack.support) then
+        dropUnsupportedItems(stack.items, {})
+    end
+end
+
+event.register("convertReferenceToItem", function(e)
+    local stack = captureStack(e.reference)
+    if stack then
+        timer.delayOneFrame(function() settleStack(stack) end)
+    end
+end)
+
+local placement
+event.register("CraftingFramework:StartPlacement", function(e)
+    placement = { handle = e.handle, stack = captureStack(e.reference) }
+end)
+event.register("CraftingFramework:EndPlacement", function(e)
+    if placement and placement.handle == e.handle then
+        local stack = placement.stack
+        placement = nil
+        settleStack(stack)
+    end
+end)
 
 --MCM MENU
 local function registerModConfig()
