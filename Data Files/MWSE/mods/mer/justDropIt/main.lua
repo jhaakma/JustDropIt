@@ -19,10 +19,12 @@ local validObjectTypes = {
 }
 
 --Initialisation
+local dropContactClearance = 0.1
 local function onItemDrop(e)
     if config.mcmConfig.enabled then
         common.logger:debug("Orienting %s on itemDropped", e.reference)
-        orient.orientRefToGround{ ref = e.reference, offset = 0}
+        -- Start just above the native contact point so rounding cannot skip the support.
+        orient.orientRefToGround{ ref = e.reference, offset = dropContactClearance }
     end
 end
 event.register("itemDropped", onItemDrop, { priority = 10 })
