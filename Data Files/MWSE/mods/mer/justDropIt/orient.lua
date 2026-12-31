@@ -129,8 +129,12 @@ function this.getGroundBelowRef(e)
 end
 
 function this.applyGroundResult(ref, result)
+    local cf = include("CraftingFramework.interop")
+    local placement = cf and cf.resolvePositioningConfig and cf.resolvePositioningConfig(ref)
     this.positionRef(ref, result)
-    if doOrient(result) then
+    if placement and placement.maxSteepness == 0 then
+        this.resetXYOrientation(ref)
+    elseif doOrient(result) then
         this.orientRef(ref, result)
     end
 end
